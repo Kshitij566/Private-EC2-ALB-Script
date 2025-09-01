@@ -1,0 +1,134 @@
+#!/bin/bash
+set -euo pipefail
+
+#######################################
+# Variables (edit these as needed)
+#######################################
+REGION="ap-south-1"
+PROJECT="priv-ec2-alb"
+VPC_CIDR="10.0.0.0/16"
+PUBLIC_SUBNET1_CIDR="10.0.1.0/24"
+PUBLIC_SUBNET2_CIDR="10.0.2.0/24"
+PRIVATE_SUBNET1_CIDR="10.0.11.0/24"
+PRIVATE_SUBNET2_CIDR="10.0.12.0/24"
+INSTANCE_TYPE="t3.micro"
+AMI_ID=$(aws ec2 describe-images \
+    --owners amazon \
+    --filters "Name=name,Values=al2023-ami-*-x86_64" "Name=state,Values=available" \
+    --query 'Images | sort_by(@, &CreationDate)[-1].ImageId' \
+    --region $REGION --output text)
+KEY_NAME=""   # <-- Optional: specify existing keypair name
+
+#######################################
+# Create Networking
+#######################################
+echo "[1/6] Creating VPC..."
+VPC_ID=$(aws ec2 create-vpc \
+    --cidr-block $VPC_CIDR \
+    --query 'Vpc.VpcId' \
+    --region $REGION --output text)
+aws ec2 create-tags --resources $VPC_ID --tags Key=Name,Value=$PROJECT-vpc
+
+echo "[2/6] Creating Subnets..."
+AZ1=$(aws ec2 describe-availability-zones --region $REGION --query 'AvailabilityZones[0].ZoneName' --output text)
+AZ2=$(aws ec2 describe-availability-zones --region $REGION --query 'AvailabilityZones[1].ZoneName' --output text)
+
+PUB_SUBNET1=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PUBLIC_SUBNET1_CIDR --availability-zone $AZ1 --query 'Subnet.SubnetId' --region $REGION --output text)
+PUB_SUBNET2=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PUBLIC_SUBNET2_CIDR --availability-zone $AZ2 --query 'Subnet.SubnetId' --region $REGION --output text)
+PRIV_SUBNET1=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PRIVATE_SUBNET1_CIDR --availability-zone $AZ1 --query 'Subnet.SubnetId' --region $REGION --output text)
+PRIV_SUBNET2=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PRIVATE_SUBNET2_CIDR --availability-zone $AZ2 --query 'Subnet.SubnetId' --region $REGION --output text)
+
+echo "[3/6] Creating IGW + NAT..."
+IGW=$(aws ec2 create-internet-gateway --region $REGION --query 'InternetGateway.InternetGatewayId' --output text)
+aws ec2 attach-internet-gateway --vpc-id $VPC_ID --internet-gateway-id $IGW --region $REGION
+
+# Public RT
+PUB_RT=$(aws ec2 create-route-table --vpc-id $VPC_ID --query 'RouteTable.RouteTableId' --region $REGION --output text)
+aws ec2 create-route --route-table-id $PUB_RT --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW --region $REGION
+aws ec2 associate-route-table --route-table-id $PUB_RT --subnet-id $PUB_SUBNET1 --region $REGION
+aws ec2 associate-route-table --route-table-id $PUB_RT --subnet-id $PUB_SUBNET2 --region $REGION
+
+# NAT
+EIP_ALLOC=$(aws ec2 allocate-address --domain vpc --query 'AllocationId' --region $REGION --output text)
+NATGW=$(aws ec2 create-nat-gateway --subnet-id $PUB_SUBNET1 --allocation-id $EIP_ALLOC --query 'NatGateway.NatGatewayId' --region $REGION --output text)
+echo "Waiting for NAT GW..."
+aws ec2 wait nat-gateway-available --nat-gateway-ids $NATGW --region $REGION
+
+# Private RT
+PRIV_RT=$(aws ec2 create-route-table --vpc-id $VPC_ID --query 'RouteTable.RouteTableId' --region $REGION --output text)
+aws ec2 create-route --route-table-id $PRIV_RT --destination-cidr-block 0.0.0.0/0 --nat-gateway-id $NATGW --region $REGION
+aws ec2 associate-route-table --route-table-id $PRIV_RT --subnet-id $PRIV_SUBNET1 --region $REGION
+aws ec2 associate-route-table --route-table-id $PRIV_RT --subnet-id $PRIV_SUBNET2 --region $REGION
+
+#######################################
+# Security Groups
+#######################################
+echo "[4/6] Creating Security Groups..."
+ALB_SG=$(aws ec2 create-security-group --group-name $PROJECT-alb-sg --description "ALB SG" --vpc-id $VPC_ID --region $REGION --query 'GroupId' --output text)
+aws ec2 authorize-security-group-ingress --group-id $ALB_SG --protocol tcp --port 80 --cidr 0.0.0.0/0 --region $REGION
+
+EC2_SG=$(aws ec2 create-security-group --group-name $PROJECT-ec2-sg --description "EC2 SG" --vpc-id $VPC_ID --region $REGION --query 'GroupId' --output text)
+aws ec2 authorize-security-group-ingress --group-id $EC2_SG --protocol tcp --port 80 --source-group $ALB_SG --region $REGION
+
+#######################################
+# Launch EC2 (in private subnet)
+#######################################
+echo "[5/6] Launching EC2..."
+USERDATA=$(cat <<'EOF'
+#!/bin/bash
+yum install -y nginx
+systemctl enable nginx
+systemctl start nginx
+echo "<h1>Hello from Private EC2 via ALB</h1>" > /usr/share/nginx/html/index.html
+EOF
+)
+
+EC2_ID=$(aws ec2 run-instances \
+    --image-id $AMI_ID \
+    --instance-type $INSTANCE_TYPE \
+    --subnet-id $PRIV_SUBNET1 \
+    --security-group-ids $EC2_SG \
+    ${KEY_NAME:+--key-name $KEY_NAME} \
+    --user-data "$USERDATA" \
+    --region $REGION \
+    --query 'Instances[0].InstanceId' \
+    --output text)
+
+aws ec2 wait instance-running --instance-ids $EC2_ID --region $REGION
+
+#######################################
+# ALB Setup
+#######################################
+echo "[6/6] Creating ALB..."
+ALB_ARN=$(aws elbv2 create-load-balancer \
+    --name $PROJECT-alb \
+    --subnets $PUB_SUBNET1 $PUB_SUBNET2 \
+    --security-groups $ALB_SG \
+    --region $REGION \
+    --query 'LoadBalancers[0].LoadBalancerArn' \
+    --output text)
+
+TG_ARN=$(aws elbv2 create-target-group \
+    --name $PROJECT-tg \
+    --protocol HTTP --port 80 \
+    --vpc-id $VPC_ID \
+    --target-type instance \
+    --region $REGION \
+    --query 'TargetGroups[0].TargetGroupArn' \
+    --output text)
+
+aws elbv2 register-targets --target-group-arn $TG_ARN --targets Id=$EC2_ID --region $REGION
+
+aws elbv2 create-listener \
+    --load-balancer-arn $ALB_ARN \
+    --protocol HTTP --port 80 \
+    --default-actions Type=forward,TargetGroupArn=$TG_ARN \
+    --region $REGION
+
+ALB_DNS=$(aws elbv2 describe-load-balancers --load-balancer-arns $ALB_ARN --region $REGION --query 'LoadBalancers[0].DNSName' --output text)
+
+echo "=================================================="
+echo "Setup complete ✅"
+echo "ALB DNS: http://$ALB_DNS"
+echo "Your EC2 is private. Access only via ALB."
+echo "=================================================="
