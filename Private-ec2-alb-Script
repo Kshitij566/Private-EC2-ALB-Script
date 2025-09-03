@@ -2,22 +2,44 @@
 set -euo pipefail
 
 #######################################
-# Variables (edit these as needed)
+# Variables - Edit these as needed
 #######################################
 REGION="ap-south-1"
-PROJECT="priv-ec2-alb"
 VPC_CIDR="10.0.0.0/16"
+
+# Subnets
 PUBLIC_SUBNET1_CIDR="10.0.1.0/24"
 PUBLIC_SUBNET2_CIDR="10.0.2.0/24"
 PRIVATE_SUBNET1_CIDR="10.0.11.0/24"
 PRIVATE_SUBNET2_CIDR="10.0.12.0/24"
+
+# EC2
 INSTANCE_TYPE="t3.micro"
+KEY_NAME=""   # <-- Optional: specify existing keypair name
+
+# Names (customize freely)
+VPC_NAME="MyCustomVPC"
+PUB_SUBNET1_NAME="MyPublicSubnet1"
+PUB_SUBNET2_NAME="MyPublicSubnet2"
+PRIV_SUBNET1_NAME="MyPrivateSubnet1"
+PRIV_SUBNET2_NAME="MyPrivateSubnet2"
+PUB_RT_NAME="MyPublicRouteTable"
+PRIV_RT_NAME="MyPrivateRouteTable"
+IGW_NAME="MyInternetGateway"
+NAT_NAME="MyNatGateway"
+ALB_NAME="MyApplicationLB"
+TG_NAME="MyTargetGroup"
+ALB_SG_NAME="MyALBSG"
+EC2_SG_NAME="MyEC2SG"
+
+#######################################
+# AMI Lookup (Amazon Linux 2023 latest)
+#######################################
 AMI_ID=$(aws ec2 describe-images \
     --owners amazon \
     --filters "Name=name,Values=al2023-ami-*-x86_64" "Name=state,Values=available" \
     --query 'Images | sort_by(@, &CreationDate)[-1].ImageId' \
     --region $REGION --output text)
-KEY_NAME=""   # <-- Optional: specify existing keypair name
 
 #######################################
 # Create Networking
@@ -25,25 +47,33 @@ KEY_NAME=""   # <-- Optional: specify existing keypair name
 echo "[1/6] Creating VPC..."
 VPC_ID=$(aws ec2 create-vpc \
     --cidr-block $VPC_CIDR \
-    --query 'Vpc.VpcId' \
-    --region $REGION --output text)
-aws ec2 create-tags --resources $VPC_ID --tags Key=Name,Value=$PROJECT-vpc
+    --region $REGION --query 'Vpc.VpcId' --output text)
+aws ec2 create-tags --resources $VPC_ID --tags Key=Name,Value=$VPC_NAME
 
 echo "[2/6] Creating Subnets..."
 AZ1=$(aws ec2 describe-availability-zones --region $REGION --query 'AvailabilityZones[0].ZoneName' --output text)
 AZ2=$(aws ec2 describe-availability-zones --region $REGION --query 'AvailabilityZones[1].ZoneName' --output text)
 
 PUB_SUBNET1=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PUBLIC_SUBNET1_CIDR --availability-zone $AZ1 --query 'Subnet.SubnetId' --region $REGION --output text)
+aws ec2 create-tags --resources $PUB_SUBNET1 --tags Key=Name,Value=$PUB_SUBNET1_NAME
+
 PUB_SUBNET2=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PUBLIC_SUBNET2_CIDR --availability-zone $AZ2 --query 'Subnet.SubnetId' --region $REGION --output text)
+aws ec2 create-tags --resources $PUB_SUBNET2 --tags Key=Name,Value=$PUB_SUBNET2_NAME
+
 PRIV_SUBNET1=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PRIVATE_SUBNET1_CIDR --availability-zone $AZ1 --query 'Subnet.SubnetId' --region $REGION --output text)
+aws ec2 create-tags --resources $PRIV_SUBNET1 --tags Key=Name,Value=$PRIV_SUBNET1_NAME
+
 PRIV_SUBNET2=$(aws ec2 create-subnet --vpc-id $VPC_ID --cidr-block $PRIVATE_SUBNET2_CIDR --availability-zone $AZ2 --query 'Subnet.SubnetId' --region $REGION --output text)
+aws ec2 create-tags --resources $PRIV_SUBNET2 --tags Key=Name,Value=$PRIV_SUBNET2_NAME
 
 echo "[3/6] Creating IGW + NAT..."
 IGW=$(aws ec2 create-internet-gateway --region $REGION --query 'InternetGateway.InternetGatewayId' --output text)
 aws ec2 attach-internet-gateway --vpc-id $VPC_ID --internet-gateway-id $IGW --region $REGION
+aws ec2 create-tags --resources $IGW --tags Key=Name,Value=$IGW_NAME
 
 # Public RT
 PUB_RT=$(aws ec2 create-route-table --vpc-id $VPC_ID --query 'RouteTable.RouteTableId' --region $REGION --output text)
+aws ec2 create-tags --resources $PUB_RT --tags Key=Name,Value=$PUB_RT_NAME
 aws ec2 create-route --route-table-id $PUB_RT --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW --region $REGION
 aws ec2 associate-route-table --route-table-id $PUB_RT --subnet-id $PUB_SUBNET1 --region $REGION
 aws ec2 associate-route-table --route-table-id $PUB_RT --subnet-id $PUB_SUBNET2 --region $REGION
@@ -53,9 +83,11 @@ EIP_ALLOC=$(aws ec2 allocate-address --domain vpc --query 'AllocationId' --regio
 NATGW=$(aws ec2 create-nat-gateway --subnet-id $PUB_SUBNET1 --allocation-id $EIP_ALLOC --query 'NatGateway.NatGatewayId' --region $REGION --output text)
 echo "Waiting for NAT GW..."
 aws ec2 wait nat-gateway-available --nat-gateway-ids $NATGW --region $REGION
+aws ec2 create-tags --resources $NATGW --tags Key=Name,Value=$NAT_NAME
 
 # Private RT
 PRIV_RT=$(aws ec2 create-route-table --vpc-id $VPC_ID --query 'RouteTable.RouteTableId' --region $REGION --output text)
+aws ec2 create-tags --resources $PRIV_RT --tags Key=Name,Value=$PRIV_RT_NAME
 aws ec2 create-route --route-table-id $PRIV_RT --destination-cidr-block 0.0.0.0/0 --nat-gateway-id $NATGW --region $REGION
 aws ec2 associate-route-table --route-table-id $PRIV_RT --subnet-id $PRIV_SUBNET1 --region $REGION
 aws ec2 associate-route-table --route-table-id $PRIV_RT --subnet-id $PRIV_SUBNET2 --region $REGION
@@ -64,10 +96,10 @@ aws ec2 associate-route-table --route-table-id $PRIV_RT --subnet-id $PRIV_SUBNET
 # Security Groups
 #######################################
 echo "[4/6] Creating Security Groups..."
-ALB_SG=$(aws ec2 create-security-group --group-name $PROJECT-alb-sg --description "ALB SG" --vpc-id $VPC_ID --region $REGION --query 'GroupId' --output text)
+ALB_SG=$(aws ec2 create-security-group --group-name $ALB_SG_NAME --description "ALB SG" --vpc-id $VPC_ID --region $REGION --query 'GroupId' --output text)
 aws ec2 authorize-security-group-ingress --group-id $ALB_SG --protocol tcp --port 80 --cidr 0.0.0.0/0 --region $REGION
 
-EC2_SG=$(aws ec2 create-security-group --group-name $PROJECT-ec2-sg --description "EC2 SG" --vpc-id $VPC_ID --region $REGION --query 'GroupId' --output text)
+EC2_SG=$(aws ec2 create-security-group --group-name $EC2_SG_NAME --description "EC2 SG" --vpc-id $VPC_ID --region $REGION --query 'GroupId' --output text)
 aws ec2 authorize-security-group-ingress --group-id $EC2_SG --protocol tcp --port 80 --source-group $ALB_SG --region $REGION
 
 #######################################
@@ -101,7 +133,7 @@ aws ec2 wait instance-running --instance-ids $EC2_ID --region $REGION
 #######################################
 echo "[6/6] Creating ALB..."
 ALB_ARN=$(aws elbv2 create-load-balancer \
-    --name $PROJECT-alb \
+    --name $ALB_NAME \
     --subnets $PUB_SUBNET1 $PUB_SUBNET2 \
     --security-groups $ALB_SG \
     --region $REGION \
@@ -109,7 +141,7 @@ ALB_ARN=$(aws elbv2 create-load-balancer \
     --output text)
 
 TG_ARN=$(aws elbv2 create-target-group \
-    --name $PROJECT-tg \
+    --name $TG_NAME \
     --protocol HTTP --port 80 \
     --vpc-id $VPC_ID \
     --target-type instance \
